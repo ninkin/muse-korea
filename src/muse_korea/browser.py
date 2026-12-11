@@ -18,6 +18,7 @@ import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import localproxy
 from .core import home, read_json, subdir, write_json
 
 DEFAULT_PORT = 9344
@@ -150,7 +151,8 @@ def _start_xvfb(env: dict) -> int | None:
     return None
 
 
-def launch_args(binary: str, profile: Path, port: int, headless: bool, sandbox: bool = True) -> list[str]:
+def launch_args(binary: str, profile: Path, port: int, headless: bool, sandbox: bool = True,
+                ignore_cert_errors: bool = False) -> list[str]:
     args = [
         binary,
         f"--user-data-dir={profile}",
@@ -171,6 +173,10 @@ def launch_args(binary: str, profile: Path, port: int, headless: bool, sandbox: 
             args.append("--no-sandbox")  # root이거나 샌드박스를 쓸 수 없는 컨테이너에서만 붙인다
     if headless:
         args.append("--headless=new")
+    if ignore_cert_errors:
+        # MUSE_KR_IGNORE_CERT_ERRORS=1 일 때만. TLS 가로채기 CA를 Chrome이 신뢰하지 못할 때
+        # 마지막 수단으로 쓴다. 모든 인증서 오류를 무시하므로 로그인에는 쓰지 않는 편이 좋다.
+        args.append("--ignore-certificate-errors")
     args.append("about:blank")
     return args
 
@@ -182,7 +188,17 @@ def start(headless: bool | None = None) -> dict:
         return {"endpoint": external_endpoint(), "external": True, "started": False}
     info = read_json(info_path(), {})
     if info.get("port") and alive(info["port"]):
-        return {**info, "started": False}
+        # 로컬 프록시가 죽었는데 브라우저만 살아 있으면 Chrome이 가리키는 포트가
+        # 사라진 상태라 다시 접속이 안 된다. 둘 다 내리고 처음부터 띄운다.
+        proxy_port = info.get("proxy", {}).get("port")
+        if localproxy.wants_local_proxy() and not localproxy.is_alive(proxy_port):
+            stop()
+        else:
+            return {**info, "started": False}
+    elif info.get("proxy", {}).get("pid"):
+        # 브라우저는 꺼졌는데 로컬 프록시만 남은 경우 정리한다.
+        _kill(info["proxy"]["pid"])
+        info = {}
 
     binary = find_browser()
     if not binary:
@@ -194,6 +210,21 @@ def start(headless: bool | None = None) -> dict:
         # 리눅스 Chrome은 --lang 보다 환경변수를 따른다. VM은 대개 영어라 사이트가 영어 화면을 주고,
         # 그러면 "QR코드 로그인" 같은 한글 버튼을 찾지 못한다.
         env["LANGUAGE"] = "ko_KR:ko:en_US:en"
+    # 인증이 필요한 상류 프록시가 있으면 Chrome이 407을 받아 터널을 못 뚫는다.
+    # 로컬 포워드 프록시를 띄워 인증을 붙이고, Chrome은 127.0.0.1만 보게 한다.
+    proxy_proc = None
+    proxy_port = None
+    if localproxy.wants_local_proxy():
+        try:
+            proxy_proc, proxy_port = localproxy.spawn(home())
+        except localproxy.LocalProxyError as exc:
+            raise BrowserError(f"로컬 프록시를 띄우지 못했습니다: {exc}")
+        # ALL_PROXY까지 함께 바꾼다. Chrome은 ALL_PROXY를 개별 변수보다
+        # 먼저 볼 수 있어, 그대로 두면 인증정보 없는 CONNECT를 상류로 보내 407을 받는다.
+        # 토큰이 브라우저 프로세스 환경에 남지 않게 하는 효과도 있다.
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            env[key] = f"http://127.0.0.1:{proxy_port}"
+    ignore_cert_errors = os.environ.get("MUSE_KR_IGNORE_CERT_ERRORS") == "1"
     xvfb_pid = None
     warning = ""
     if sys.platform.startswith("linux") and not headless and not _has_display():
@@ -212,7 +243,7 @@ def start(headless: bool | None = None) -> dict:
         offset = log_path.stat().st_size if log_path.exists() else 0
         with open(log_path, "ab") as log:
             proc = subprocess.Popen(
-                launch_args(binary, profile, port, headless, sandbox),
+                launch_args(binary, profile, port, headless, sandbox, ignore_cert_errors),
                 stdout=log, stderr=log, stdin=subprocess.DEVNULL, env=env, start_new_session=True,
             )
         deadline = time.time() + 30
@@ -230,7 +261,7 @@ def start(headless: bool | None = None) -> dict:
                 "이 환경에서는 Chromium 샌드박스를 쓸 수 없어 `--no-sandbox`로 띄웠습니다. "
                 "원하지 않으면 MUSE_KR_NO_SANDBOX=0 으로 끄세요.")
             continue
-        _kill(proc.pid, xvfb_pid)
+        _kill(proc.pid, xvfb_pid, proxy_proc.pid if proxy_proc else None)
         if exited:
             raise BrowserError(f"브라우저가 바로 종료됐습니다. {explain(output)} (전체 로그: {log_path})")
         raise BrowserError(
@@ -240,6 +271,8 @@ def start(headless: bool | None = None) -> dict:
         "endpoint": f"http://127.0.0.1:{port}", "port": port, "pid": proc.pid, "xvfb_pid": xvfb_pid,
         "binary": binary, "headless": bool(headless), "sandbox": sandbox, "profile": str(profile),
     }
+    if proxy_proc is not None:
+        info["proxy"] = {"pid": proxy_proc.pid, "port": proxy_port}
     write_json(info_path(), info)
     return {**info, "started": True, "warning": warning}
 
@@ -296,9 +329,10 @@ def driver_error() -> str | None:
 
 
 def stop() -> bool:
-    """우리가 띄운 브라우저만 끈다. 외부 브라우저(MUSE_KR_CDP_URL)는 건드리지 않는다."""
+    """우리가 띄운 브라우저만 끈다. 외부 브라우저(MUSE_KR_CDP_URL)는 건드리지 않는다.
+    로컬 프록시를 함께 띄웠으면 그것도 같이 내린다."""
     info = read_json(info_path(), {})
-    stopped = _kill(info.get("pid"), info.get("xvfb_pid"))
+    stopped = _kill(info.get("pid"), info.get("xvfb_pid"), info.get("proxy", {}).get("pid"))
     try:
         info_path().unlink()
     except OSError:

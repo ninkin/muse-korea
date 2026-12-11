@@ -123,8 +123,11 @@ def keepalive(context, services: list[Service]) -> list[dict]:
 
 # ---------------------------------------------------------------- QR 로그인
 
-def _click(page, text: str, wait: float = 6.0) -> bool:
-    """보이는 버튼·링크·글자를 찾아 누른다. 없으면 False."""
+def _click(page, text: str, wait: float = 6.0, force: bool = True) -> bool:
+    """보이는 버튼·링크·글자를 찾아 누른다. 없으면 False.
+    force=False면 강제 클릭을 쓰지 않는다. 팝업을 여는 단계에는 강제 클릭을
+    쓰면 안 된다: 강제 클릭은 사용자 제스처가 아니라서 Chrome이 팝업을 막고,
+    사이트는 로그인 오류로 처리한다."""
     deadline = time.time() + wait
     while True:
         for locator in (
@@ -138,9 +141,11 @@ def _click(page, text: str, wait: float = 6.0) -> bool:
                     if not item.is_visible():
                         continue
                     try:
-                        item.click(timeout=2500)
+                        item.click(timeout=5000)
                     except Exception:
-                        item.click(timeout=2500, force=True)
+                        if not force:
+                            continue
+                        item.click(timeout=5000, force=True)
                     return True
             except Exception:
                 continue
@@ -158,13 +163,37 @@ def _newest(context, known: set, fallback):
 
 
 def _open(context, service: Service, main, known: set):
-    main.goto(service.login_url, wait_until="domcontentloaded", timeout=30000)
+    # 프록시를 거치는 느린 네트워크에서는 첫 페이지 로딩이 30초를 넘기기도 한다.
+    # domcontentloaded만 기다리면 카카오 SDK 같은 외부 스크립트가 아직 안 뜬
+    # 상태에서 단계를 눌러 로그인 오류가 난다. load까지 기다린다.
+    main.goto(service.login_url, wait_until="load", timeout=60000)
     main.wait_for_timeout(1500)
     active = main
-    for text in service.steps:
-        if _click(active, text):
-            active.wait_for_timeout(1500)
-            active = _newest(context, known, active)
+    pending = list(service.steps)
+    for _round in range(3):
+        remaining = []
+        for text in pending:
+            # 팝업을 여는 단계에는 강제 클릭을 쓰지 않는다 (위 _click 설명 참조).
+            if _click(active, text, wait=12, force=False):
+                active.wait_for_timeout(1500)
+                active = _newest(context, known, active)
+            else:
+                remaining.append(text)
+        if not remaining:
+            break
+        pending = remaining
+        # 단계를 못 눌렀는데 새 페이지(팝업)가 늦게 뜨는 경우: 느린 네트워크에서는
+        # 팝업이 10초 넘게 걸려 열리기도 해서 다음 단계를 놓친다. 최대 25초 기다렸다가
+        # 새 페이지가 뜨면 남은 단계를 거기서 다시 시도한다.
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            new_active = _newest(context, known, active)
+            if new_active is not active:
+                active = new_active
+                break
+            main.wait_for_timeout(400)
+        else:
+            break
     return active
 
 

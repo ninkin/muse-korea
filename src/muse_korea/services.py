@@ -98,6 +98,9 @@ BUILTIN = [
         refresh=["QR코드 새로고침"],
         check_url="https://www.korail.com/ticket/myticket/list",
         login_re=r"korail\.com/ticket/login|accounts\.kakao\.com|kauth\.kakao\.com",
+        # 로그아웃 상태의 예매내역 페이지는 로그인 화면으로 튕기지 않고 200으로 빈 화면을 준다.
+        # 상단 로그인 링크(a.btnGoLogin)가 보이면 로그아웃 상태다.
+        out_selector="a.btnGoLogin",
         domains=["korail.com"],
         app="카카오톡 > 더보기 > 우측 상단 QR코드 스캔 (코레일은 카카오 로그인을 거친다)",
         note="코레일 계정에 카카오 간편로그인이 연결되어 있어야 한다",

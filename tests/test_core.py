@@ -268,3 +268,105 @@ def test_cli_parses_main_commands():
     assert parser.parse_args(["login", "--url", "https://x.kr/login"]).service == "custom"
     assert parser.parse_args(["keepalive", "--install", "--interval", "15"]).interval == 15
     assert parser.parse_args(["cookies", "kakao", "--format", "netscape"]).format == "netscape"
+
+
+class FakeOpenPage:
+    def __init__(self):
+        self.goto_calls = []
+
+    def goto(self, url, wait_until=None, timeout=None):
+        self.goto_calls.append(url)
+
+    def wait_for_timeout(self, ms):
+        pass
+
+
+def test_open_retries_failed_step_when_popup_opens_late(monkeypatch):
+    service = services.load()["korail"]
+    main, popup = FakeOpenPage(), FakeOpenPage()
+    calls = {"newest": 0}
+    clicks = []
+
+    def fake_click(page, text, wait=6.0, force=True):
+        clicks.append(text)
+        if text == "카카오 로그인":
+            return True
+        return clicks.count("QR코드 로그인") > 1  # 처음에는 안 눌리고, 다시 시도하면 눌린다
+
+    def fake_newest(context, known, fallback):
+        calls["newest"] += 1
+        return main if calls["newest"] < 3 else popup
+
+    monkeypatch.setattr(flow, "_click", fake_click)
+    monkeypatch.setattr(flow, "_newest", fake_newest)
+    assert flow._open(object(), service, main, set()) is popup
+    assert clicks.count("QR코드 로그인") == 2
+    assert main.goto_calls == ["https://www.korail.com/ticket/login"]
+
+
+def test_open_fast_path_clicks_each_step_once(monkeypatch):
+    service = services.load()["korail"]
+    main = FakeOpenPage()
+    clicks = []
+    monkeypatch.setattr(flow, "_click", lambda page, text, wait=6.0, force=True: clicks.append(text) or True)
+    monkeypatch.setattr(flow, "_newest", lambda context, known, fallback: fallback)
+    assert flow._open(object(), service, main, set()) is main
+    assert clicks == ["카카오 로그인", "QR코드 로그인"]
+
+
+class FakeCheckResponse:
+    def __init__(self, status=200):
+        self.status = status
+
+
+class FakeLocator:
+    def __init__(self, count):
+        self._count = count
+
+    def count(self):
+        return self._count
+
+
+class FakeCheckPage:
+    def __init__(self, url, login_link_count):
+        self.url = url
+        self._login_link_count = login_link_count
+
+    def goto(self, url, wait_until=None, timeout=None):
+        self.url = url
+        return FakeCheckResponse(200)
+
+    def wait_for_timeout(self, ms):
+        pass
+
+    def inner_text(self, selector, timeout=None):
+        return "본문 바로가기 / 로그인"
+
+    def locator(self, selector):
+        return FakeLocator(self._login_link_count if selector == "a.btnGoLogin" else 0)
+
+    def is_closed(self):
+        return False
+
+    def close(self):
+        pass
+
+
+class FakeCheckContext:
+    def __init__(self, page):
+        self._page = page
+        self.pages = [page]
+
+    def new_page(self):
+        return self._page
+
+
+def test_korail_check_tells_logged_out_by_login_link():
+    service = services.load()["korail"]
+    assert service.out_selector == "a.btnGoLogin"
+    logged_out = flow.check(
+        FakeCheckContext(FakeCheckPage("https://www.korail.com/ticket/myticket/list", 1)), service)
+    assert logged_out is False
+    logged_in = flow.check(
+        FakeCheckContext(FakeCheckPage("https://www.korail.com/ticket/myticket/list", 0)), service)
+    assert logged_in is True
